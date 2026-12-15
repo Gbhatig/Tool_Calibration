@@ -1,0 +1,5 @@
+Flask
+python-dateutil
+Pillow
+bcrypt
+pypdf
