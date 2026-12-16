@@ -56,7 +56,7 @@ post(
     password="testing-password",
     department="QA",
 )
-post("/action/checkout/" + key, day="2024-01-01", lab="Lab")
+post("/action/checkout/" + key, sent_date="2024-01-01", return_date="2024-01-15", lab="Lab")
 
 
 def upload(result):

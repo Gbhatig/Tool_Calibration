@@ -5,18 +5,64 @@
 {% macro csrf() %}<input type=hidden name=csrf value="{{session.csrf}}">{% endmacro %}
 {% macro controls(keys,obj={}) %}<div class=grid>{% for k in keys.split() %}<label>{{k.replace('_',' ')|capitalize}}
 {% if k in options or k=='custodian' %}<select name="{{k}}">{% for v in users if k=='custodian' %}<option value="{{v}}" {{'selected' if obj.get(k)==v}}>{{users[v]}}</option>{% endfor %}{% for v in options.get(k,[]) %}<option {{'selected' if obj.get(k)==v}}>{{v}}</option>{% endfor %}</select>
-{% else %}<input name="{{k}}" value="{{obj.get(k) or ''}}" type="{{dict(day='date',frequency='number',email='email',password='password').get(k,'text')}}" {{'required' if k not in 'manufacturer model serial least_count range vendor remarks notes'.split()}}>{% endif %}</label>{% endfor %}</div>{% endmacro %}
+{% else %}<input name="{{k}}" value="{{obj.get(k) or ''}}" type="{{dict(day='date',sent_date='date',return_date='date',frequency='number',email='email',password='password').get(k,'text')}}" {{'required' if k not in 'manufacturer model serial least_count range vendor remarks notes'.split()}}>{% endif %}</label>{% endfor %}</div>{% endmacro %}
 <nav><b>◈ &nbsp;TGS Calibrate</b>{% if g.user %}{% for p in ['Overview','Register','Verifications','Audit','Users'] if (p!='Audit' or g.manager) and (p!='Users' or g.admin) %}<a href="/{{p}}">{{p}}</a>{% endfor %}<form style="margin-left:auto" method=post action=/action/logout>{{csrf()}}<button>Sign out</button></form>{% endif %}</nav>
 <main>
 {% if page=='Login' %}<section style="max-width:400px;margin:10vh auto"><h1>Sign in</h1>Instrument calibration management<p>{{get_flashed_messages()|join}}</p><form method=post>{{csrf()}}{{controls('email password')}}<button>Sign in</button></form></section>
 {% else %}
 <small>{{g.user.name}} &nbsp; / &nbsp; {{g.user.role}} &nbsp; · &nbsp; {{today}}</small>
 <header>{% if back_url %}<a class=btn style="background:#526378" href="{{back_url}}">← Back</a>{% endif %}<h1>{{a.code if a else page}}</h1>{% if page=='Register' and g.manager %}<a class=btn href=/New>＋ Add instrument</a>{% endif %}</header>
+{% for cat,m in get_flashed_messages(with_categories=true) %}<section style="border-color:{{'#108777' if cat=='ok' else '#d34152'}};background:{{'#f0fdf9' if cat=='ok' else '#fff5f6'}};color:{{'#0f5132' if cat=='ok' else '#9f1239'}};font-weight:600">{{'✓' if cat=='ok' else '⚠'}} {{m}}</section>{% endfor %}
 {% set colors={'Calibrated':'#108777','Due Soon':'#b67106','Overdue':'#d34152','Under Calibration':'#246acc','Pending Verification':'#7952be','Out of Service':'#526378'} %}
 {% if page=='Overview' %}
 <div class=row><article>Active instruments<strong>{{active|length}}</strong></article><article>Due within 30 days<strong>{{active|selectattr('status','equalto','Due Soon')|list|length}}</strong></article><article><a href=/Verifications>Certificates to review →</a><strong>{{docs|length}}</strong></article></div>
 <div class=row style="align-items:stretch"><article><h2>Calibration status</h2><div class=row><svg width=170 height=170 viewBox="0 0 42 42" style="transform:rotate(-90deg)"><circle cx=21 cy=21 r=16 stroke="#edf2fa" fill=none stroke-width="5"/>{% set ns=namespace(n=0) %}{% for s,c in colors.items() %}{% set n=100*(active|selectattr('status','equalto',s)|list|length)/(active|length or 1) %}<circle cx=21 cy=21 r=16 pathLength=100 stroke="{{c}}" stroke-dasharray="{{n}} 100" stroke-dashoffset="{{ -ns.n }}" fill=none stroke-width=5></circle>{% set ns.n=ns.n+n %}{% endfor %}</svg><div style="flex:1">{% for s,c in colors.items() %}<a style="color:{{c}};line-height:2" href="/Register?status={{s}}">● {{s}} <b style="float:right">{{active|selectattr('status','equalto',s)|list|length}}</b></a><br>{% endfor %}</div></div></article>
 <article><h2>Instruments by department</h2>{% for d,items in active|groupby('department') %}{{d}} · {{items|length}}<progress max="{{active|length}}" value="{{items|length}}"></progress>{% else %}Add an instrument to start tracking your departments.{% endfor %}</article></div>
+<section><h2>Calibration due dates by month</h2>
+<div class=grid>
+{% for m in due_months %}
+<div style="border:1px solid #edf0f6;border-radius:9px;padding:14px">
+  <b>{{m.label}}</b> <small style="float:right">{{m.assets|length}} instrument{{'s' if m.assets|length!=1 else ''}}</small>
+  <progress max="{{due_total}}" value="{{m.assets|length}}" style="margin:8px 0"></progress>
+  <details style="margin:6px 0 0"><summary>View due dates</summary>
+  {% for x in m.assets %}<div style="padding:6px 0;border-top:1px solid #edf0f6"><a href="/Instrument/{{x.id}}">{{x.code}} · {{x.name}}</a><br><small>Due {{x.due}}</small> <span style="color:{{colors.get(x.status)}}">{{x.status}}</span></div>{% endfor %}
+  </details>
+</div>
+{% else %}<small>No verified calibration due dates yet.</small>{% endfor %}
+</div>
+</section>
+{% set pending_ids = docs|map(attribute='asset')|list %}
+<section><details id=bulk-cal><summary>Bulk calibration</summary>
+<form method=post enctype=multipart/form-data action=/action/bulk_calibrate>{{csrf()}}
+<div class=grid style="margin-top:14px">
+  <label>Action<select name=mode id=bulk-mode><option value=checkout>Check out for calibration</option><option value=upload>Upload certificate</option></select></label>
+</div>
+<div style="max-height:320px;overflow:auto;border:1px solid #edf0f6;border-radius:7px;margin:10px 0">
+<table>
+  <tr><th><label style="display:flex;align-items:center;gap:6px"><input type=checkbox id=bulk-all> Select</label></th><th>Instrument</th><th>Due date</th><th>Status</th><th>Lab</th></tr>
+  {% for x in active|selectattr('due')|sort(attribute='due') if x.id not in pending_ids and x.status in ['Due Soon', 'Overdue'] %}
+  <tr>
+    <td><input type=checkbox name=asset_id value="{{x.id}}"></td>
+    <td><a href="/Instrument/{{x.id}}">{{x.name}}</a><br><small>{{x.code}} · {{x.department}}</small></td>
+    <td>{{x.due}}</td>
+    <td><span style="color:{{colors.get(x.status)}}">{{x.status}}</span></td>
+    <td>
+      <select name="lab_{{x.id}}" class=bulk-lab>
+        <option value="">Select lab</option>
+        {% for l in labs %}<option value="{{l}}" {{'selected' if x.vendor==l}}>{{l}}</option>{% endfor %}
+        <option value="__other__">Other...</option>
+      </select>
+      <input name="lab_other_{{x.id}}" placeholder="Enter lab name" style="display:none;margin-top:6px">
+    </td>
+  </tr>
+  {% else %}<tr><td colspan=5>No due soon or overdue instruments available.</td></tr>{% endfor %}
+</table>
+</div>
+<fieldset id=bulk-checkout style="border:0;padding:0;margin:14px 0 0">{{controls('sent_date return_date')}}<button>Confirm bulk check out</button></fieldset>
+<fieldset id=bulk-upload disabled hidden style="border:0;padding:0;margin:14px 0 0">{{controls('number day result notes')}}<input required type=file name=file accept=".pdf,.jpg,.jpeg,.png" style="margin-bottom:14px;display:block"><button>Confirm bulk upload</button></fieldset>
+</form>
+</details></section>
+<script>(()=>{const m=document.getElementById('bulk-mode'),co=document.getElementById('bulk-checkout'),up=document.getElementById('bulk-upload'),all=document.getElementById('bulk-all'),boxes=[...document.querySelectorAll('#bulk-cal [name=asset_id]')];if(!m)return;const syncRow=b=>{const tr=b.closest('tr'),s=tr.querySelector('.bulk-lab'),o=tr.querySelector('[name^="lab_other_"]'),isOther=s.value==='__other__';s.required=b.checked;o.style.display=isOther?'block':'none';o.required=b.checked&&isOther};const sync=()=>{const isCo=m.value==='checkout';co.disabled=!isCo;co.hidden=!isCo;up.disabled=isCo;up.hidden=isCo;boxes.forEach(syncRow)};m.addEventListener('change',sync);all.addEventListener('change',()=>{boxes.forEach(b=>{b.checked=all.checked;syncRow(b)})});boxes.forEach(b=>{const tr=b.closest('tr');b.addEventListener('change',()=>syncRow(b));tr.querySelector('.bulk-lab').addEventListener('change',()=>syncRow(b))});sync()})();</script>
 <h2>Upcoming and overdue calibrations</h2>
 {% set rows=active|selectattr('due')|rejectattr('hold')|sort(attribute='due')|list %}
 {% elif page=='Register' %}
@@ -25,12 +71,13 @@
 {% for c in docs %}<section><a href="/Instrument/{{c.asset}}">{{(allrows|selectattr('id','equalto',c.asset)|first).code}} · Review certificate →</a></section>{% else %}No certificates awaiting review.{% endfor %}
 {% elif page in ['Edit','New'] and g.manager %}
 <section><form method=post action="/action/save{{('/'+id) if id else ''}}">{{csrf()}}{{controls('code serial '+fields|join(' '),a)}}<button>Save instrument</button></form></section>
+<script>(()=>{const f=document.querySelector('[name=frequency]'),u=document.querySelector('[name=unit]'),p=document.querySelector('[name=priority]');if(!f||!u||!p)return;p.style.pointerEvents='none';p.style.background='#f4f6fa';p.tabIndex=-1;const sync=()=>{const n=parseFloat(f.value);if(!n)return;const m=u.value==='Years'?n*12:u.value==='Days'?n/30:n;p.value=m<=3?'High':m<=6?'Medium':'Low'};f.addEventListener('input',sync);u.addEventListener('change',sync);sync()})();</script>
 {% elif page=='Instrument' %}
-<section><header><h1>{{a.name}}</h1><span>{{a.status}}</span> Due {{a.due or '—'}} {% if g.manager and not a.archived %}<a href="/Edit/{{id}}">Edit</a>{% endif %}</header>
+<section><header><h1>{{a.name}}</h1><span>{{a.status}}</span> Due {{a.due or '—'}}{% if checkout %} · Sent {{checkout.sent_date or checkout.dispatch}} · Return {{checkout.return_date or '—'}} ({{checkout.lab}}){% endif %} {% if g.manager and not a.archived %}<a href="/Edit/{{id}}">Edit</a>{% endif %}</header>
 <b>Acceptance criteria · {{a.acceptance_criteria}}</b>
 <details><summary>Instrument specifications</summary><div class=grid>{% for k in ['serial']+fields %}<div><small>{{k.replace('_',' ')|capitalize}}</small><br>{{users.get(a[k],a[k]) or '—'}}</div>{% endfor %}</div></details>
 {% if not a.archived and not docs|selectattr('state','equalto','Pending')|list %}
-{% for op,title,keys in [('upload','Upload certificate','number day result lab notes'),('checkout','Check out for calibration','lab day'),('quarantine','Out of service','reason'),('retire','Retire','reason'),('delete','Delete draft','')] if (g.manager or op in ['upload','checkout']) and (op!='delete' or (g.admin and not docs)) and (op!='checkout' or not a.hold) %}
+{% for op,title,keys in [('upload','Upload certificate','number day result lab notes'),('checkout','Check out for calibration','lab sent_date return_date'),('quarantine','Out of service','reason'),('retire','Retire','reason'),('delete','Delete draft','')] if (g.manager or op in ['upload','checkout']) and (op!='delete' or (g.admin and not docs)) and (op!='checkout' or not a.hold) %}
 <details><summary>{{title}}</summary><form method=post enctype=multipart/form-data action="/action/{{op}}/{{id}}">{{csrf()}}{{controls(keys)}}{% if op=='upload' %}<input required type=file name=file accept=".pdf,.jpg,.jpeg,.png">{% endif %}<button>Confirm {{title|lower}}</button></form></details>{% endfor %}{% endif %}</section>
 <h2>Certificates</h2>{% for c in docs %}<section><a href="/file/{{token(c.id)}}">{{c.number}}</a> · {{c.day}} · {{c.result}} · {{c.lab}} · {{c.notes}} <span>{{c.state}}</span> {{c.reason or ''}}
 {% if c.state=='Pending' and g.manager %}<p>Acceptance criteria · {{a.acceptance_criteria}}</p><iframe src="/file/{{token(c.id)}}?raw=1"></iframe><form method=post class=row>{{csrf()}}<input type=hidden name=doc value="{{c.id}}"><button formnovalidate formaction="/action/verify/{{id}}">Verify</button><input required name=reason placeholder="Reason for rejection"><button formaction="/action/reject/{{id}}">Reject</button></form>{% endif %}</section>{% endfor %}

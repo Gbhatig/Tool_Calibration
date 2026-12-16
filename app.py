@@ -148,6 +148,11 @@ options = dict(
 )
 
 
+def priority_for(freq, unit):
+    months = freq * 12 if unit == "Years" else freq / 30 if unit == "Days" else freq
+    return "High" if months <= 3 else "Medium" if months <= 6 else "Low"
+
+
 def assets():
     for r in sql("select * from assets order by code"):
         a = dict(r)
@@ -185,13 +190,89 @@ def message(a):
     )
 
 
+def validate_doc_file(storage):
+    """Read and validate an uploaded PDF, JPEG, or PNG certificate."""
+    body = storage.read()
+    if len(body) > 15 * 1024**2:
+        abort(413)
+    try:
+        if body.startswith(b"%PDF-"):
+            assert len(PdfReader(io.BytesIO(body)).pages)
+            return "application/pdf", body
+        im = Image.open(io.BytesIO(body))
+        mime = {"JPEG": "image/jpeg", "PNG": "image/png"}[im.format]
+        im.verify()
+        return mime, body
+    except Exception:
+        abort(400, "Invalid PDF, JPG or PNG")
+
+
+def try_checkout(a, lab, sent, ret):
+    """Check out an instrument unless doing so puts every same-named unit under calibration."""
+    same = [
+        x
+        for x in assets()
+        if not x["archived"]
+        and x["name"].strip().lower() == a["name"].strip().lower()
+    ]
+    if len(same) > 1 and all(
+        x["id"] == a["id"] or x["hold"] == "Under Calibration" for x in same
+    ):
+        msg = (
+            f"Cannot send {a['code']} ({a['name']}) for calibration: "
+            "not all units of the same instrument can be under calibration at once."
+        )
+        flash(msg, "error")
+        key = f"checkout-limit:{a['id']}:{now()}"
+        for u in sql("select * from users where active"):
+            if (
+                u["id"] in (g.user["id"], a["custodian"])
+                or u["role"] == "Quality Manager"
+                and u["department"] == a["department"]
+                or u["role"] == "Admin"
+            ):
+                queue(key, u["email"], msg + "\n" + message(a))
+        log("checkout_blocked", a["id"], a, dict(reason=msg))
+        return False
+    change = dict(
+        lab=lab,
+        sent_date=sent.isoformat(),
+        return_date=ret.isoformat(),
+    )
+    sql("update assets set hold=?,updated=? where id=?", "Under Calibration", now(), a["id"])
+    log("checkout", a["id"], a, change)
+    return True
+
+
+def submit_doc(a, number, day, result, lab, notes, mime, body):
+    """Record a pending calibration certificate and quarantine immediately on failure."""
+    doc = uid()
+    sql(
+        "insert into docs values(?,?,?,?,?,?,?,?,?,'Pending',null,null,null,?,?)",
+        doc,
+        a["id"],
+        number,
+        day.isoformat(),
+        result,
+        lab,
+        notes,
+        g.user["id"],
+        now(),
+        mime,
+        body,
+    )
+    hold = "Out of Service" if result == "Fail" else a["hold"]
+    sql("update assets set hold=?,updated=? where id=?", hold, now(), a["id"])
+    log("upload", a["id"], a, dict(doc=doc, result=result))
+
+
 @app.post("/action/<op>")
 @app.post("/action/<op>/<id>")
 def action(op, id=None):
     if op == "logout":
         session.clear()
         return redirect("/login")
-    if not g.manager and op not in ("checkout", "upload"):
+    if not g.manager and op not in ("checkout", "upload", "bulk_calibrate"):
         abort(403)
     a = next((x for x in assets() if x["id"] == id), None)
     if a and a["archived"]:
@@ -221,7 +302,7 @@ def action(op, id=None):
         data = {k: request.form.get(k, "").strip() for k in fields}
         for k in "name acceptance_criteria department location custodian".split():
             field(k)
-        for k in ("priority", "source", "unit"):
+        for k in ("source", "unit"):
             if data[k] not in options[k]:
                 abort(400)
         if (
@@ -230,6 +311,7 @@ def action(op, id=None):
             or not 1 <= int(field("frequency")) <= 3650
         ):
             abort(400)
+        data["priority"] = priority_for(int(data["frequency"]), data["unit"])
         args = (
             field("code"),
             request.form.get("serial", "").strip() or None,
@@ -253,6 +335,75 @@ def action(op, id=None):
             )
         dest = "/Instrument/" + id
         change = dict(data, code=args[0], serial=args[1])
+    elif op == "bulk_calibrate":
+        mode = field("mode")
+        ids = request.form.getlist("asset_id")
+        if not ids:
+            flash("Select at least one instrument.", "error")
+            return redirect("/")
+        by_id = {x["id"]: x for x in assets()}
+        targets = []
+        for aid in ids:
+            item = by_id.get(aid)
+            if (
+                not item
+                or item["archived"]
+                or one("select id from docs where asset=? and state='Pending'", aid)
+            ):
+                abort(409)
+            targets.append(item)
+        count = 0
+        row_labs = {}
+        for item in targets:
+            rl = request.form.get(f"lab_{item['id']}", "").strip()
+            if rl == "__other__":
+                rl = request.form.get(f"lab_other_{item['id']}", "").strip()
+            rl = rl or request.form.get("lab", "").strip()
+            if not rl:
+                flash(f"Select a calibration lab for {item['code']}.", "error")
+                return redirect("/")
+            row_labs[item["id"]] = rl
+        if mode == "checkout":
+            sent = date.fromisoformat(field("sent_date"))
+            ret = date.fromisoformat(field("return_date"))
+            if ret < sent:
+                abort(400, "Return date cannot be before sent date")
+            for item in targets:
+                if item["hold"] in ("Under Calibration", "Out of Service"):
+                    abort(409)
+                if try_checkout(item, row_labs[item["id"]], sent, ret):
+                    count += 1
+            if count:
+                flash(f"Checked out {count} instrument(s) for calibration.", "ok")
+        elif mode == "upload":
+            day = date.fromisoformat(field("day"))
+            result = field("result")
+            number = field("number")
+            notes = request.form.get("notes")
+            if day > today() or result not in options["result"]:
+                abort(400)
+            mime, body = validate_doc_file(request.files["file"])
+            for item in targets:
+                last = one("select max(day) from history where asset=?", item["id"])[0]
+                if last and day.isoformat() < last:
+                    flash(
+                        f"Skipped {item['code']}: calibration date {day.isoformat()} is earlier than verified history ({last}).",
+                        "error",
+                    )
+                    continue
+                submit_doc(
+                    item, number, day, result, row_labs[item["id"]], notes, mime, body
+                )
+                count += 1
+            if count:
+                flash(
+                    f"Uploaded certificate for {count} instrument(s) (pending verification).",
+                    "ok",
+                )
+        else:
+            abort(400)
+        g.db.commit()
+        return redirect("/")
     elif not a:
         abort(404)
     elif op == "delete":
@@ -266,10 +417,13 @@ def action(op, id=None):
         if op == "checkout":
             if a["hold"] in ("Under Calibration", "Out of Service"):
                 abort(409)
-            change = dict(
-                lab=field("lab"), dispatch=date.fromisoformat(field("day")).isoformat()
-            )
-            hold = "Under Calibration"
+            sent = date.fromisoformat(field("sent_date"))
+            ret = date.fromisoformat(field("return_date"))
+            if ret < sent:
+                abort(400, "Return date cannot be before sent date")
+            try_checkout(a, field("lab"), sent, ret)
+            g.db.commit()
+            return redirect(dest)
         elif op == "upload":
             day = date.fromisoformat(field("day"))
             last = one("select max(day) from history where asset=?", id)[0]
@@ -279,36 +433,19 @@ def action(op, id=None):
                 or field("result") not in options["result"]
             ):
                 abort(400)
-            body = request.files["file"].read()
-            if len(body) > 15 * 1024**2:
-                abort(413)
-            try:
-                if body.startswith(b"%PDF-"):
-                    assert len(PdfReader(io.BytesIO(body)).pages)
-                    mime = "application/pdf"
-                else:
-                    im = Image.open(io.BytesIO(body))
-                    mime = {"JPEG": "image/jpeg", "PNG": "image/png"}[im.format]
-                    im.verify()
-            except Exception:
-                abort(400, "Invalid PDF, JPG or PNG")
-            doc = uid()
-            sql(
-                "insert into docs values(?,?,?,?,?,?,?,?,?,'Pending',null,null,null,?,?)",
-                doc,
-                id,
+            mime, body = validate_doc_file(request.files["file"])
+            submit_doc(
+                a,
                 field("number"),
-                day.isoformat(),
+                day,
                 field("result"),
                 field("lab"),
                 request.form.get("notes"),
-                g.user["id"],
-                now(),
                 mime,
                 body,
             )
-            change = dict(doc=doc, result=field("result"))
-            hold = "Out of Service" if field("result") == "Fail" else a["hold"]
+            g.db.commit()
+            return redirect(dest)
         else:
             change = dict(reason=field("reason"))
             hold = "Retired" if op == "retire" else "Out of Service"
@@ -452,6 +589,14 @@ def view(page="Overview", id=None):
         back_url = f"/Instrument/{id}"
     elif page == "New":
         back_url = session.get("back_new", "/Register")
+    checkout = None
+    if id and a.get("hold") == "Under Calibration":
+        r = one(
+            "select after from audit where entity=? and action='checkout' order by stamp desc limit 1",
+            id,
+        )
+        if r:
+            checkout = json.loads(r[0])
     docs = sql(
         (
             "select id,asset,number,day,result,lab,notes,state,reason,uploaded from docs where asset=? order by uploaded desc"
@@ -460,6 +605,32 @@ def view(page="Overview", id=None):
         ),
         *((id,) if id else ()),
     ).fetchall()
+    active = [x for x in allrows if not x["archived"]]
+    due_by_month = {}
+    for x in sorted((x for x in active if x["due"]), key=lambda x: x["due"]):
+        ym = x["due"][:7]
+        if ym not in due_by_month:
+            due_by_month[ym] = {
+                "ym": ym,
+                "label": date.fromisoformat(x["due"]).strftime("%B %Y"),
+                "assets": [],
+            }
+        due_by_month[ym]["assets"].append(x)
+    due_months = list(due_by_month.values())
+    due_total = sum(len(m["assets"]) for m in due_months)
+    labs = sorted(
+        {
+            x["vendor"].strip()
+            for x in allrows
+            if x.get("vendor") and x["vendor"].strip()
+        }
+        | {
+            r[0].strip()
+            for r in sql("select distinct lab from docs where lab is not null and lab != ''")
+            if r[0].strip()
+        }
+        | {"In-House Metrology"}
+    )
     return render_template(
         "main.html",
         **locals(),
@@ -468,7 +639,6 @@ def view(page="Overview", id=None):
         sql=sql,
         token=sign.dumps,
         today=today(),
-        active=[x for x in allrows if not x["archived"]],
     )
 
 
