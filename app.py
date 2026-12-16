@@ -1,4 +1,5 @@
 import os, sqlite3, json, secrets, io, csv, bcrypt, sys, smtplib
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, date, timezone
 from zoneinfo import ZoneInfo
 from uuid import uuid4
@@ -370,14 +371,30 @@ def file(token):
         key = sign.loads(token, max_age=300)
     except Exception:
         abort(403)
-    c = one("select body,mime from docs where id=?", key)
-    return Response(
-        c[0],
-        mimetype=c[1],
-        headers={
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
+    c = one(
+        "select id,asset,number,day,result,lab,notes,state,mime,body from docs where id=?",
+        key,
+    )
+    if not c:
+        abort(404)
+    if request.args.get("raw"):
+        return Response(
+            c["body"],
+            mimetype=c["mime"],
+            headers={
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    a = next((x for x in assets() if x["id"] == c["asset"]), {})
+    return render_template(
+        "main.html",
+        page="File",
+        doc=c,
+        a=a,
+        raw_token=sign.dumps(c["id"]),
+        back_url=f"/Instrument/{c['asset']}",
+        today=today(),
     )
 
 
@@ -421,6 +438,20 @@ def view(page="Overview", id=None):
             mimetype="text/csv",
             headers={"Content-Disposition": "attachment; filename=register.csv"},
         )
+    back_url = None
+    ref = urlparse(request.referrer) if request.referrer else None
+    if ref and ref.netloc == request.host:
+        ref_rel = ref.path + ("?" + ref.query if ref.query else "")
+        if page == "Instrument" and id and ref.path in ("/", "/Overview", "/Register", "/Verifications"):
+            session[f"back_{id}"] = ref_rel
+        elif page == "New" and ref.path in ("/", "/Overview", "/Register"):
+            session["back_new"] = ref_rel
+    if page == "Instrument" and id:
+        back_url = session.get(f"back_{id}", "/Register")
+    elif page == "Edit" and id:
+        back_url = f"/Instrument/{id}"
+    elif page == "New":
+        back_url = session.get("back_new", "/Register")
     docs = sql(
         (
             "select id,asset,number,day,result,lab,notes,state,reason,uploaded from docs where asset=? order by uploaded desc"

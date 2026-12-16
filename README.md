@@ -1,4 +1,4 @@
-# Caliper | Instrument calibration pilot
+# TGS Calibrate | Instrument calibration pilot
 
 Run locally with Python 3.11+ from the extracted directory.
 
